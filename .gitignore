@@ -3,3 +3,5 @@ _old/
 .DS_Store
 *.zip
 *.dmg
+__pycache__/
+*.pyc
