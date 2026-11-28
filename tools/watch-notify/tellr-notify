@@ -1,0 +1,99 @@
+#!/usr/bin/env python3
+"""
+tellr-notify — buzz your iPhone + Apple Watch when an AI job is done.
+
+Two ways to use it:
+  1. As a Claude Code hook (Stop / Notification). Claude Code pipes JSON on stdin.
+  2. From anything else (scripts, bots, cron, n8n...):
+       tellr-notify "Title" "Message"
+
+It sends a push through ntfy (https://ntfy.sh) to your private topic, stored in
+~/.config/tellr/notify-topic by setup.sh. By default Claude Code alerts are only
+sent when you've been away from the Mac for a minute, so you don't get buzzed
+while you're watching the screen. Set TELLR_NOTIFY_ALWAYS=1 to always send.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.request
+
+CONFIG = os.path.expanduser("~/.config/tellr/notify-topic")
+SERVER = os.environ.get("TELLR_NOTIFY_SERVER", "https://ntfy.sh")
+IDLE_SECONDS = int(os.environ.get("TELLR_NOTIFY_IDLE", "60"))
+
+
+def topic():
+    try:
+        with open(CONFIG) as f:
+            return f.read().strip()
+    except OSError:
+        sys.exit("tellr-notify: no topic yet. Run tools/watch-notify/setup.sh first.")
+
+
+def mac_idle_seconds():
+    """Seconds since the last keyboard/mouse input on this Mac (0 if unknown)."""
+    try:
+        out = subprocess.run(["ioreg", "-c", "IOHIDSystem"], capture_output=True, text=True, timeout=3).stdout
+        m = re.search(r'"HIDIdleTime" = (\d+)', out)
+        return int(m.group(1)) / 1_000_000_000 if m else 0
+    except Exception:
+        return 0
+
+
+def send(title, message, priority="default", tags=""):
+    req = urllib.request.Request(f"{SERVER}/{topic()}", data=message.encode("utf-8"), method="POST")
+    # HTTP headers must be latin-1; strip anything else from the title
+    req.add_header("Title", title.encode("latin-1", "ignore").decode("latin-1"))
+    req.add_header("Priority", priority)
+    if tags:
+        req.add_header("Tags", tags)
+    try:
+        urllib.request.urlopen(req, timeout=8).read()
+    except Exception as e:  # never break the agent because a push failed
+        print(f"tellr-notify: couldn't send ({e})", file=sys.stderr)
+
+
+def shorten(text, limit=220):
+    text = " ".join((text or "").split())
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+
+def from_claude_hook(event):
+    if os.environ.get("TELLR_NOTIFY_ALWAYS") != "1" and mac_idle_seconds() < IDLE_SECONDS:
+        return  # you're at the Mac; no need to buzz your wrist
+    project = os.path.basename(event.get("cwd") or "") or "Claude Code"
+    name = event.get("hook_event_name")
+    if name == "Stop":
+        if event.get("stop_hook_active"):
+            return
+        summary = shorten(event.get("last_assistant_message")) or "Finished its turn."
+        send(f"Claude finished · {project}", summary, tags="white_check_mark")
+    elif name == "Notification":
+        msg = shorten(event.get("message")) or "Needs your attention."
+        send(f"Claude needs you · {project}", msg, priority="high", tags="hourglass")
+    elif name == "SubagentStop":
+        send(f"Subagent finished · {project}", shorten(event.get("last_assistant_message")) or "Done.", priority="low")
+
+
+def main():
+    args = sys.argv[1:]
+    if args:  # manual use: tellr-notify "Title" "Message" [priority]
+        title = args[0]
+        message = args[1] if len(args) > 1 else "Done."
+        send(title, message, priority=args[2] if len(args) > 2 else "default", tags="bell")
+        return
+    raw = sys.stdin.read() if not sys.stdin.isatty() else ""
+    try:
+        event = json.loads(raw) if raw.strip() else {}
+    except json.JSONDecodeError:
+        event = {}
+    if event.get("hook_event_name"):
+        from_claude_hook(event)
+    else:
+        send("Tellr", shorten(raw) or "Done.")
+
+
+if __name__ == "__main__":
+    main()
